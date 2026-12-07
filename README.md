@@ -1,15 +1,68 @@
-# FIX protocol from scratch (Go)
+# Learn FIX by building it (Go)
 
-A minimal FIX 4.4 engine, a **server** (acceptor, a toy broker) and a **client** (initiator, a trader), written without any FIX library so every part of the protocol is visible.
+You'll build a FIX 4.4 engine from scratch, plus a **server** (acceptor, a toy broker) and a **client** (initiator, a trader). The plumbing is already written: sockets, the event loop, logging and the tests. **Your job is every `TODO(stage N)`.**
 
 ```
-fix/       wire format: encode, parse, checksum, stream framing   (layer 1)
-session/   session layer: logon, heartbeats, seq nums, resend      (layer 2)
-cmd/server acceptor app: fills NewOrderSingle with ExecutionReports (layer 3)
-cmd/client initiator app: sends 3 orders, waits for fills, logs out
+fix/        wire format: encode, parse, checksum, framing     stages 1–2
+session/    session layer: logon, heartbeats, seq nums        stages 3–5
+cmd/server  the broker: answers orders                        stage 6
+cmd/client  the trader: sends orders                          stage 6
 ```
 
-## Run it
+## How to work
+
+1. Read the concept section for the stage below.
+2. Find its TODOs:
+   ```bash
+   grep -rn "TODO(stage 1)" .
+   ```
+3. Run that stage's tests until they pass:
+   ```bash
+   go test ./... -run Stage1 -v
+   ```
+4. Stuck? Ask Claude to explain or review your code. The finished version is on the `solution` branch, so peek only at the function you're stuck on:
+   ```bash
+   git diff main solution -- fix/message.go
+   ```
+
+Stages build on each other, because the session tests send real encoded messages. Do them in order: everything fails until stage 1 passes.
+
+---
+
+## Stage 1: The wire format (`fix/message.go`)
+
+A FIX message is `tag=value` fields separated by the SOH byte (`0x01`). In logs, SOH is shown as `|`:
+
+```
+8=FIX.4.4|9=45|35=0|49=A|56=B|34=2|52=20260101-00:00:00.000|10=123|
+```
+
+- **8 BeginString** always comes first, then **9 BodyLength**, then **35 MsgType**.
+- **BodyLength** is the number of bytes from the start of `35=` up to and including the SOH just before `10=`.
+- **10 CheckSum** always comes last. It is the sum of every byte before `10=`, mod 256, written as exactly 3 digits (`007`).
+- Field order matters in FIX, which is why `Message.Fields` is a slice, not a map.
+
+You implement `Encode`, `checksum` and `Parse`.
+
+## Stage 2: Framing (`fix/message.go`)
+
+TCP gives you a byte stream, not messages: one read can return half a message, or three. You implement `ReadMessage`:
+
+1. Read up to the first SOH: that's `8=...`.
+2. Read up to the next SOH: that's `9=n`. Now you know how long the message is.
+3. Read exactly `n` more bytes of body.
+4. Read the 7-byte trailer `10=xxx<SOH>`.
+
+Once stages 1 and 2 pass, the codec is done.
+
+## Stage 3: Logon and Logout (`session/session.go`)
+
+FIX runs a *session* on top of TCP.
+
+- **Logon (35=A):** the initiator sends it first and proposes **108 HeartBtInt**. The acceptor checks it and replies with its own Logon. Until logon completes, any other message is a protocol violation.
+- **Logout (35=5)** is a handshake: one side sends it, the other confirms it, and then the socket closes.
+
+Once stage 3 passes, you can watch a real logon between the two programs:
 
 ```bash
 go run ./cmd/server
@@ -19,34 +72,61 @@ go run ./cmd/server
 go run ./cmd/client -hb 5
 ```
 
-Every message in and out is logged with `|` in place of the SOH byte.
+## Stage 4: Heartbeats and TestRequest
 
-## Suggested reading order
+How do you tell a quiet peer from a dead one?
 
-1. **`fix/message.go`: the wire format.** A message is `tag=value` fields separated by SOH (`0x01`).
-   - It always starts with `8=FIX.4.4`, then `9=BodyLength`, then `35=MsgType`, and ends with `10=CheckSum`.
-   - BodyLength counts the bytes from `35=` up to the SOH before `10=`.
-   - CheckSum is the sum of all preceding bytes mod 256, written as three digits.
-   - `ReadMessage` shows how you frame messages on a TCP byte stream: read `8=`, read `9=n`, then read exactly `n + 7` bytes.
-2. **`session/session.go`: the session layer.** This is where FIX gets its reliability.
-   - **Logon (35=A):** the initiator sends it first and proposes `HeartBtInt` (108); the acceptor replies with its own Logon.
-   - **Sequence numbers (34):** each side numbers its outgoing messages 1, 2, 3, … The receiver checks every number it gets:
-     - **too high** means messages are missing, so it sends a ResendRequest (35=2).
-     - **too low** without `PossDupFlag` is a fatal error, so it logs out.
-   - **Resend:** application messages are re-sent with `43=Y`. Admin messages are skipped with SequenceReset-GapFill (`35=4|123=Y|36=next`).
-   - **Liveness:** if you have been quiet for one interval, send a Heartbeat (35=0). If the peer has been silent for about 1.2 intervals, send a TestRequest (35=1); the peer must answer with a Heartbeat that echoes 112. If it stays silent for about 2 intervals, drop the connection.
-   - **Logout (35=5):** one side sends it, the other confirms it, and then the TCP connection closes.
-3. **`cmd/server`, `cmd/client`: the application layer.**
-   - NewOrderSingle (35=D) carries ClOrdID 11, Symbol 55, Side 54, OrderQty 38, OrdType 40 and Price 44.
-   - The server answers with ExecutionReports (35=8): first New (`150=0`), then Trade/Filled (`150=F, 39=2`), or Rejected (`150=8`).
+- If **you** have sent nothing for one interval, send a **Heartbeat (35=0)**.
+- If **the peer** has sent nothing for about 1.2 intervals, send a **TestRequest (35=1)** with a **112 TestReqID**. The peer must answer with a Heartbeat that echoes that ID.
+- If the peer is still silent after about 2 intervals, it's dead: disconnect.
 
-## Simplifications (good next exercises)
+## Stage 5: Sequence numbers (the heart of FIX)
 
-- **Sequence numbers live in memory** and reset on every connection (`141=Y`). Real engines persist them, along with sent messages, so a reconnect can resume the session and resend what was lost.
-- **No data dictionary:** required fields and value types are not validated, and nothing sends a Reject (35=3) or BusinessMessageReject (35=j).
-- **No repeating groups** (e.g. `453=NoPartyIDs`): the parser treats every field as flat.
-- **One hard-coded counterparty, no TLS, no auth** (Username 553 / Password 554).
-- **The matching engine fills every order** at its limit price. You could try partial fills, OrderCancelRequest (35=F), or a real order book.
-- **Test resends** by changing the client so it skips a seq number, then watch the ResendRequest and GapFill flow.
+Each side numbers its outgoing messages **34 MsgSeqNum** 1, 2, 3, … (`Send` already does this). This is what lets FIX promise that no message is lost and none is processed twice.
 
-Reference: the FIX Trading Community specs at https://www.fixtrading.org/standards/
+The receiver checks every incoming number against the one it expects:
+
+| incoming vs expected | meaning | action |
+|---|---|---|
+| equal | normal | process it, expect +1 |
+| higher | messages were lost | send **ResendRequest (35=2)** `7=expected 16=0` |
+| lower, `43=Y` | a resend of something you already have | ignore it |
+| lower, no `43=Y` | the sessions are out of sync | Logout, disconnect |
+
+When you **receive** a ResendRequest, replay what you sent, keeping the original sequence numbers:
+
+- **Application messages** are resent with **43 PossDupFlag=Y** and **122 OrigSendingTime**. This way the other side can recognise them as copies.
+- **Admin messages** (heartbeats and so on) are never resent. Instead, cover each run of them with a **SequenceReset-GapFill** (`35=4 123=Y 36=<next seq>`), which says "skip ahead to here".
+
+Think about it: why must ResendRequest and SequenceReset be handled *before* the gap check?
+
+## Stage 6: Orders (`cmd/server`, `cmd/client`)
+
+Now the business messages.
+
+- The client sends a **NewOrderSingle (35=D)** with these fields:
+  - 11 ClOrdID: the client's own order ID
+  - 55 Symbol
+  - 54 Side: 1 = Buy, 2 = Sell
+  - 38 OrderQty
+  - 40 OrdType: 2 = Limit
+  - 44 Price
+  - 60 TransactTime
+- The server answers with **ExecutionReports (35=8)**:
+  - **New** (`150=0, 39=0`): the order was accepted.
+  - **Filled** (`150=F, 39=2`), carrying CumQty 14, LeavesQty 151, LastQty 32, LastPx 31 and AvgPx 6.
+  - Or **Rejected** (`150=8, 39=8`) if the order is invalid.
+
+When everything passes, run the server and client again. You should see the client log on, get its orders filled (and one rejected), and log out.
+
+---
+
+## After that: extensions
+
+- **Persist** sequence numbers and sent messages to disk so a reconnect resumes the session instead of resetting it (`141=Y`).
+- **Validate messages:** check for required fields and send a Reject (35=3) when one is missing.
+- **Handle repeating groups** (e.g. `453 NoPartyIDs`).
+- **Add order types:** partial fills, OrderCancelRequest (35=F), a real order book.
+- **Interoperate:** connect your client to a QuickFIX/J or quickfixgo acceptor. A real third-party engine is the real test.
+
+Spec: https://www.fixtrading.org/standards/ · Field lookup: https://www.onixs.biz/fix-dictionary/4.4/
