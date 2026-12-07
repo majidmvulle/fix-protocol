@@ -126,6 +126,9 @@ func (s *Session) Logout(text string) {
 
 var errDone = errors.New("session ended")
 
+// Imported for you; strconv.FormatInt is handy for TestReqIDs in stage 4.
+var _ = strconv.Itoa
+
 func (s *Session) run() error {
 	// A reader goroutine turns the byte stream into messages.
 	type result struct {
@@ -151,10 +154,9 @@ func (s *Session) run() error {
 	}()
 
 	if s.cfg.Initiator {
-		_ = s.Send(fix.New(fix.MsgLogon).
-			Set(fix.TagEncryptMethod, "0").
-			SetInt(fix.TagHeartBtInt, s.cfg.HeartBtInt).
-			Set(fix.TagResetSeqNumFlag, "Y"))
+		// TODO(stage 3): the initiator speaks first. Send a Logon (35=A) with
+		// EncryptMethod 98=0, HeartBtInt 108=s.cfg.HeartBtInt and
+		// ResetSeqNumFlag 141=Y (we start at seq 1 on every connection).
 	}
 
 	s.lastRecv = time.Now()
@@ -200,99 +202,64 @@ func (s *Session) onTimer() error {
 	if !s.loggedOn {
 		return nil
 	}
-	hb := time.Duration(s.cfg.HeartBtInt) * time.Second
-	now := time.Now()
-
-	if !s.logoutSentAt.IsZero() && now.Sub(s.logoutSentAt) > 5*time.Second {
-		return errors.New("peer did not answer Logout")
-	}
-
-	// We have been quiet for a full interval: prove we're alive.
-	s.sendMu.Lock()
-	quiet := now.Sub(s.lastSent)
-	s.sendMu.Unlock()
-	if quiet >= hb {
-		_ = s.Send(fix.New(fix.MsgHeartbeat))
-	}
-
-	// The peer has been quiet: poke it, then give up.
-	silent := now.Sub(s.lastRecv)
-	switch {
-	case silent >= 2*hb+hb/5:
-		return errors.New("peer timed out")
-	case silent >= hb+hb/5 && s.testReqID == "":
-		s.testReqID = "TEST-" + strconv.FormatInt(now.UnixNano(), 10)
-		_ = s.Send(fix.New(fix.MsgTestRequest).Set(fix.TagTestReqID, s.testReqID))
-	}
+	// TODO(stage 4): liveness. Called once a second. With hb = HeartBtInt:
+	//  - if we sent a Logout more than 5s ago and got no answer, return an error.
+	//  - if we haven't sent anything for >= hb, send a Heartbeat (35=0).
+	//    (s.lastSent is written under s.sendMu, so read it under the lock.)
+	//  - if we haven't received anything for >= 1.2*hb and no TestRequest is
+	//    outstanding, send a TestRequest (35=1) with a unique TestReqID (112)
+	//    and remember it in s.testReqID.
+	//  - if we haven't received anything for >= 2.2*hb, return an error
+	//    (the peer is gone).
 	return nil
 }
 
 func (s *Session) handle(m *fix.Message) error {
-	// 1. Identity check: the peer's Sender must be our Target and vice versa.
+	// 1. Identity check (done for you): the peer's Sender must be our Target.
 	if m.GetString(fix.TagSenderCompID) != s.cfg.TargetCompID ||
 		m.GetString(fix.TagTargetCompID) != s.cfg.SenderCompID {
 		s.Logout("CompID problem")
 		return fmt.Errorf("wrong CompIDs %s->%s", m.GetString(fix.TagSenderCompID), m.GetString(fix.TagTargetCompID))
 	}
 
-	// 2. The first message must be a Logon.
-	if !s.loggedOn && m.MsgType != fix.MsgLogon {
-		return fmt.Errorf("first message was %s, not Logon", m.MsgType)
-	}
+	// TODO(stage 3): until we are logged on, the only acceptable message is
+	// a Logon. Anything else: return an error (which drops the connection).
 
 	seq, err := m.GetInt(fix.TagMsgSeqNum)
 	if err != nil {
 		return err
 	}
+	_ = seq
 
-	// 3. ResendRequest and SequenceReset are serviced regardless of gaps,
-	//    otherwise two sides with gaps could deadlock waiting on each other.
-	switch m.MsgType {
-	case fix.MsgResendRequest:
-		s.handleResendRequest(m)
-	case fix.MsgSequenceReset:
-		return s.handleSequenceReset(m, seq)
-	}
+	// TODO(stage 5): ResendRequest and SequenceReset are serviced *before*
+	// the gap check below (why? think about two sides that both have gaps).
+	// Call s.handleResendRequest(m) / return s.handleSequenceReset(m, seq).
 
-	// 4. Sequence number check — the heart of FIX reliability.
-	switch {
-	case seq > s.inSeq:
-		// We missed messages. Ask for them; ignore this one (it'll be resent).
-		s.logf("gap detected: expected %d, got %d", s.inSeq, seq)
-		_ = s.Send(fix.New(fix.MsgResendRequest).
-			SetInt(fix.TagBeginSeqNo, s.inSeq).
-			SetInt(fix.TagEndSeqNo, 0)) // 0 = "everything up to now"
-		return nil
-	case seq < s.inSeq:
-		if m.GetString(fix.TagPossDupFlag) == "Y" {
-			return nil // a duplicate we already processed
-		}
-		s.Logout(fmt.Sprintf("MsgSeqNum too low, expecting %d but received %d", s.inSeq, seq))
-		return fmt.Errorf("seq too low: %d < %d", seq, s.inSeq)
-	}
+	// TODO(stage 5): the sequence number check. Compare seq with s.inSeq:
+	//  - higher: we missed messages. Send a ResendRequest (35=2) with
+	//    BeginSeqNo 7=s.inSeq and EndSeqNo 16=0, and don't process this one.
+	//  - lower: if PossDupFlag 43=Y it's a harmless duplicate, ignore it.
+	//    Otherwise it's fatal: send a Logout with a reason and return an error.
+	//  - equal: increment s.inSeq and fall through to dispatch.
+	// For stages 3-4 the unconditional increment below is enough.
 	s.inSeq++
 
-	// 5. Dispatch.
 	switch m.MsgType {
 	case fix.MsgLogon:
 		return s.handleLogon(m)
 	case fix.MsgHeartbeat:
-		if id := m.GetString(fix.TagTestReqID); id != "" && id == s.testReqID {
-			s.testReqID = ""
-		}
+		// TODO(stage 4): if it carries the TestReqID we're waiting for, clear s.testReqID.
 	case fix.MsgTestRequest:
-		_ = s.Send(fix.New(fix.MsgHeartbeat).Set(fix.TagTestReqID, m.GetString(fix.TagTestReqID)))
-	case fix.MsgResendRequest:
-		// already handled above
+		// TODO(stage 4): reply with a Heartbeat echoing the TestReqID (112).
+	case fix.MsgLogout:
+		// TODO(stage 3): if we didn't start the logout (s.logoutSentAt is zero),
+		// confirm it by sending our own Logout. Then return errDone.
 	case fix.MsgReject:
 		s.logf("peer rejected our message: %s", m.GetString(fix.TagText))
-	case fix.MsgLogout:
-		if s.logoutSentAt.IsZero() {
-			s.Logout("") // confirm the peer's logout
-		}
-		return errDone
 	default:
-		s.app.FromApp(s, m)
+		if !fix.IsAdmin(m.MsgType) {
+			s.app.FromApp(s, m)
+		}
 	}
 	return nil
 }
@@ -301,72 +268,32 @@ func (s *Session) handleLogon(m *fix.Message) error {
 	if s.loggedOn {
 		return nil
 	}
-	hb, err := m.GetInt(fix.TagHeartBtInt)
-	if err != nil || hb <= 0 {
-		return fmt.Errorf("invalid HeartBtInt")
-	}
-	if !s.cfg.Initiator {
-		// Acceptor adopts the interval the initiator proposed and replies.
-		s.cfg.HeartBtInt = hb
-		_ = s.Send(fix.New(fix.MsgLogon).
-			Set(fix.TagEncryptMethod, "0").
-			SetInt(fix.TagHeartBtInt, hb).
-			Set(fix.TagResetSeqNumFlag, "Y"))
-	}
-	s.loggedOn = true
-	s.logf("logged on (HeartBtInt=%ds)", s.cfg.HeartBtInt)
-	s.app.OnLogon(s)
-	return nil
+	// TODO(stage 3):
+	//  - read HeartBtInt (108); return an error if missing or <= 0.
+	//  - if we are the acceptor: adopt that interval into s.cfg.HeartBtInt
+	//    and reply with our own Logon (98=0, 108=<same>, 141=Y).
+	//  - set s.loggedOn = true and call s.app.OnLogon(s).
+	return errors.New("TODO: handleLogon")
 }
 
 // handleResendRequest replays our messages [begin, end]. Application
 // messages are resent with PossDupFlag=Y; admin messages are never resent,
 // instead runs of them are skipped with SequenceReset-GapFill.
 func (s *Session) handleResendRequest(m *fix.Message) {
-	begin, _ := m.GetInt(fix.TagBeginSeqNo)
-	end, _ := m.GetInt(fix.TagEndSeqNo)
-
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	if end == 0 || end >= s.outSeq {
-		end = s.outSeq - 1
-	}
-	s.logf("resending %d..%d", begin, end)
-
-	gapStart := 0
-	flushGap := func(next int) {
-		if gapStart == 0 {
-			return
-		}
-		gf := fix.New(fix.MsgSequenceReset).
-			Set(fix.TagGapFillFlag, "Y").
-			SetInt(fix.TagNewSeqNo, next)
-		_ = s.write(gf, gapStart, true)
-		gapStart = 0
-	}
-	for seq := begin; seq <= end; seq++ {
-		if orig, ok := s.sent[seq]; ok {
-			flushGap(seq)
-			_ = s.write(orig, seq, true)
-		} else if gapStart == 0 {
-			gapStart = seq
-		}
-	}
-	flushGap(end + 1)
+	// TODO(stage 5): replay our messages BeginSeqNo (7) .. EndSeqNo (16).
+	//  - EndSeqNo 0 means "up to the last one I sent" (s.outSeq - 1).
+	//  - Hold s.sendMu for the whole replay and use s.write(msg, seq, true)
+	//    so the original sequence numbers are reused (not s.Send!).
+	//  - App messages are in s.sent[seq]: resend them as they were.
+	//  - Admin messages were not stored: never resend them. Instead cover
+	//    each run of them with ONE SequenceReset (35=4) with GapFillFlag
+	//    123=Y and NewSeqNo 36=<seq after the run>, sent with the seq
+	//    number of the first message in the run.
 }
 
 func (s *Session) handleSequenceReset(m *fix.Message, seq int) error {
-	newSeq, err := m.GetInt(fix.TagNewSeqNo)
-	if err != nil {
-		return err
-	}
-	gapFill := m.GetString(fix.TagGapFillFlag) == "Y"
-	if gapFill && seq > s.inSeq {
-		return nil // still a gap before this; wait for the earlier messages
-	}
-	if newSeq > s.inSeq {
-		s.logf("sequence reset: expecting %d -> %d", s.inSeq, newSeq)
-		s.inSeq = newSeq
-	}
+	// TODO(stage 5): read NewSeqNo (36). If it's GapFill (123=Y) but its own
+	// seq is beyond what we expect, ignore it for now (earlier messages are
+	// still coming). Otherwise, if NewSeqNo > s.inSeq, set s.inSeq to it.
 	return nil
 }

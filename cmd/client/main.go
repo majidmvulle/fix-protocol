@@ -31,14 +31,9 @@ func (t *trader) OnLogon(s *session.Session) {
 
 // newOrder builds a limit NewOrderSingle (35=D).
 func newOrder(o order, clOrdID string) *fix.Message {
-	return fix.New(fix.MsgNewOrderSingle).
-		Set(fix.TagClOrdID, clOrdID).
-		Set(fix.TagSymbol, o.symbol).
-		Set(fix.TagSide, o.side). // 1 = Buy, 2 = Sell
-		Set(fix.TagOrderQty, o.qty).
-		Set(fix.TagOrdType, "2"). // 2 = Limit
-		Set(fix.TagPrice, o.price).
-		Set(fix.TagTransactTime, time.Now().UTC().Format(fix.SendingTimeFormat))
+	// TODO(stage 6): build a NewOrderSingle (35=D) with ClOrdID 11, Symbol 55,
+	// Side 54, OrderQty 38, OrdType 40=2 (limit), Price 44 and TransactTime 60.
+	return fix.New(fix.MsgNewOrderSingle)
 }
 
 func (t *trader) OnLogout(s *session.Session) { log.Println("logged out") }

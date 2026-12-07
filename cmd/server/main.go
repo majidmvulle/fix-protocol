@@ -37,41 +37,21 @@ func (broker) FromApp(s *session.Session, m *fix.Message) {
 // executionReports decides how the broker answers one NewOrderSingle:
 // an invalid order gets one Rejected report; a valid one gets New, then Filled.
 func executionReports(m *fix.Message) []*fix.Message {
-	qty, _ := strconv.ParseFloat(m.GetString(fix.TagOrderQty), 64)
-	px, _ := strconv.ParseFloat(m.GetString(fix.TagPrice), 64)
-	orderID := nextID("ORD")
-
-	report := func(execType, ordStatus string, leaves, cum, last, lastPx float64, text string) *fix.Message {
-		er := fix.New(fix.MsgExecutionReport).
-			Set(fix.TagOrderID, orderID).
-			Set(fix.TagClOrdID, m.GetString(fix.TagClOrdID)).
-			Set(fix.TagExecID, nextID("EXEC")).
-			Set(fix.TagExecType, execType).
-			Set(fix.TagOrdStatus, ordStatus).
-			Set(fix.TagSymbol, m.GetString(fix.TagSymbol)).
-			Set(fix.TagSide, m.GetString(fix.TagSide)).
-			Set(fix.TagOrderQty, m.GetString(fix.TagOrderQty)).
-			Set(fix.TagLastQty, fmtF(last)).
-			Set(fix.TagLastPx, fmtF(lastPx)).
-			Set(fix.TagLeavesQty, fmtF(leaves)).
-			Set(fix.TagCumQty, fmtF(cum)).
-			Set(fix.TagAvgPx, fmtF(lastPx)).
-			Set(fix.TagTransactTime, time.Now().UTC().Format(fix.SendingTimeFormat))
-		if text != "" {
-			er.Set(fix.TagText, text)
-		}
-		return er
-	}
-
-	if qty <= 0 || m.GetString(fix.TagSymbol) == "" {
-		// ExecType 8 / OrdStatus 8 = Rejected. A rejected order has LeavesQty 0.
-		return []*fix.Message{report("8", "8", 0, 0, 0, 0, "invalid quantity or symbol")}
-	}
-	return []*fix.Message{
-		report("0", "0", qty, 0, 0, 0, ""),    // ExecType 0 = New: order accepted
-		report("F", "2", 0, qty, qty, px, ""), // ExecType F = Trade, OrdStatus 2 = Filled
-	}
+	// TODO(stage 6):
+	//  - parse OrderQty (38) and Price (44); generate an OrderID with nextID("ORD").
+	//  - invalid (qty <= 0 or no Symbol): return ONE ExecutionReport (35=8)
+	//    with ExecType 150=8, OrdStatus 39=8, LeavesQty 151=0 and a Text (58).
+	//  - valid: return TWO reports with the same OrderID (37):
+	//      New:    150=0, 39=0, 151=<qty>, 14=0
+	//      Filled: 150=F, 39=2, 151=0, 14=<qty>, 32=<qty>, 31=<price>, 6=<price>
+	//  - every report: unique ExecID (17, nextID("EXEC")), echo ClOrdID 11,
+	//    Symbol 55, Side 54, OrderQty 38, and set TransactTime 60.
+	//    Format numbers with fmtF.
+	return nil
 }
+
+// Imported for you; you need time.Now() for TransactTime.
+var _ = time.Now
 
 func fmtF(f float64) string { return strconv.FormatFloat(f, 'f', -1, 64) }
 

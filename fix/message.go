@@ -81,18 +81,13 @@ func (m *Message) Clone() *Message {
 // SOH before tag 10. CheckSum is the sum of every byte before "10=", mod 256,
 // written as exactly three digits.
 func (m *Message) Encode() []byte {
-	var body bytes.Buffer
-	writeField(&body, TagMsgType, m.MsgType)
-	for _, f := range m.Fields {
-		writeField(&body, f.Tag, f.Value)
-	}
-
-	var out bytes.Buffer
-	writeField(&out, TagBeginString, BeginString)
-	writeField(&out, TagBodyLength, strconv.Itoa(body.Len()))
-	out.Write(body.Bytes())
-	fmt.Fprintf(&out, "10=%03d%c", checksum(out.Bytes()), SOH)
-	return out.Bytes()
+	// TODO(stage 1):
+	//  1. Build the body in a bytes.Buffer: "35=<MsgType><SOH>" then every
+	//     field in m.Fields. (writeField below helps.)
+	//  2. Build the output: "8=FIX.4.4<SOH>9=<len(body)><SOH>" + body.
+	//  3. Append "10=<checksum of everything so far, 3 digits><SOH>".
+	//     Hint: fmt.Fprintf(&out, "10=%03d%c", ...)
+	return nil
 }
 
 func writeField(b *bytes.Buffer, tag int, value string) {
@@ -102,12 +97,12 @@ func writeField(b *bytes.Buffer, tag int, value string) {
 	b.WriteByte(SOH)
 }
 
+// Imported for you; you will need io.ReadFull in stage 2.
+var _ = io.ReadFull
+
 func checksum(b []byte) int {
-	sum := 0
-	for _, c := range b {
-		sum += int(c)
-	}
-	return sum % 256
+	// TODO(stage 1): sum of all bytes, modulo 256.
+	return 0
 }
 
 // String renders the message with '|' instead of SOH, for logs.
@@ -123,57 +118,15 @@ var (
 
 // Parse validates and decodes one complete raw message.
 func Parse(raw []byte) (*Message, error) {
-	if len(raw) == 0 || raw[len(raw)-1] != SOH {
-		return nil, fmt.Errorf("%w: must end with SOH", ErrGarbled)
-	}
-	parts := strings.Split(string(raw[:len(raw)-1]), string(SOH))
-	if len(parts) < 4 {
-		return nil, fmt.Errorf("%w: too few fields", ErrGarbled)
-	}
-
-	fields := make([]Field, 0, len(parts))
-	for _, p := range parts {
-		eq := strings.IndexByte(p, '=')
-		if eq <= 0 {
-			return nil, fmt.Errorf("%w: bad field %q", ErrGarbled, p)
-		}
-		tag, err := strconv.Atoi(p[:eq])
-		if err != nil {
-			return nil, fmt.Errorf("%w: bad tag %q", ErrGarbled, p[:eq])
-		}
-		fields = append(fields, Field{tag, p[eq+1:]})
-	}
-
-	// The first three fields and the last one are fixed by the standard.
-	if fields[0].Tag != TagBeginString || fields[0].Value != BeginString {
-		return nil, fmt.Errorf("%w: expected 8=%s first", ErrGarbled, BeginString)
-	}
-	if fields[1].Tag != TagBodyLength {
-		return nil, fmt.Errorf("%w: expected 9 second", ErrGarbled)
-	}
-	if fields[2].Tag != TagMsgType {
-		return nil, fmt.Errorf("%w: expected 35 third", ErrGarbled)
-	}
-	last := fields[len(fields)-1]
-	if last.Tag != TagCheckSum {
-		return nil, fmt.Errorf("%w: expected 10 last", ErrGarbled)
-	}
-
-	// Verify BodyLength.
-	bodyStart := len(fmt.Sprintf("8=%s%c9=%s%c", BeginString, SOH, fields[1].Value, SOH))
-	trailer := len("10=000") + 1
-	declared, err := strconv.Atoi(fields[1].Value)
-	if err != nil || declared != len(raw)-bodyStart-trailer {
-		return nil, fmt.Errorf("%w: BodyLength %s, actual %d", ErrGarbled, fields[1].Value, len(raw)-bodyStart-trailer)
-	}
-
-	// Verify CheckSum.
-	want := fmt.Sprintf("%03d", checksum(raw[:len(raw)-trailer]))
-	if last.Value != want {
-		return nil, fmt.Errorf("%w: got %s, want %s", ErrChecksum, last.Value, want)
-	}
-
-	return &Message{MsgType: fields[2].Value, Fields: fields[3 : len(fields)-1]}, nil
+	// TODO(stage 1):
+	//  1. Split raw on SOH into "tag=value" pairs (it must end with SOH).
+	//  2. Check the order: 8=FIX.4.4 first, 9 second, 35 third, 10 last.
+	//     Return an error wrapping ErrGarbled if not.
+	//  3. Check BodyLength: bytes after "9=...<SOH>" up to the "10=" field.
+	//  4. Recompute the checksum over everything before "10=" and compare.
+	//     Return an error wrapping ErrChecksum on mismatch.
+	//  5. Return &Message{MsgType: <35 value>, Fields: <fields between 35 and 10>}.
+	return nil, errors.New("TODO: Parse")
 }
 
 // ReadMessage reads exactly one framed message from a stream.
@@ -185,31 +138,8 @@ func Parse(raw []byte) (*Message, error) {
 //  3. read the n body bytes
 //  4. read the 7-byte trailer "10=xxx<SOH>"
 func ReadMessage(r *bufio.Reader) ([]byte, error) {
-	begin, err := r.ReadBytes(SOH)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.HasPrefix(begin, []byte("8=")) {
-		return nil, fmt.Errorf("%w: stream does not start with 8=", ErrGarbled)
-	}
-	lenField, err := r.ReadBytes(SOH)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.HasPrefix(lenField, []byte("9=")) {
-		return nil, fmt.Errorf("%w: expected 9= after 8=", ErrGarbled)
-	}
-	n, err := strconv.Atoi(string(lenField[2 : len(lenField)-1]))
-	if err != nil || n <= 0 || n > 1<<20 {
-		return nil, fmt.Errorf("%w: bad BodyLength", ErrGarbled)
-	}
-	rest := make([]byte, n+7) // body + "10=xxx<SOH>"
-	if _, err := io.ReadFull(r, rest); err != nil {
-		return nil, err
-	}
-	raw := make([]byte, 0, len(begin)+len(lenField)+len(rest))
-	raw = append(raw, begin...)
-	raw = append(raw, lenField...)
-	raw = append(raw, rest...)
-	return raw, nil
+	// TODO(stage 2): follow the 4 steps in the comment above.
+	// Useful: r.ReadBytes(SOH), strconv.Atoi, io.ReadFull.
+	// Guard against silly BodyLength values (<= 0 or huge).
+	return nil, errors.New("TODO: ReadMessage")
 }
